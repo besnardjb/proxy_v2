@@ -8,6 +8,8 @@ use std::{
     os::unix::prelude::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
+    thread,
+    time::Duration,
 };
 
 use rayon::{
@@ -17,6 +19,9 @@ use rayon::{
 use serde::{Deserialize, Serialize};
 use serde_binary::binary_stream;
 
+use zmq::{self, Context};
+
+use crate::ftio::FtioClient;
 use crate::{
     exporter::ExporterFactory,
     proxy_common::{check_prefix_dir, list_files_with_ext_in, unix_ts, ProxyErr},
@@ -26,10 +31,92 @@ use crate::{
 use crate::proxy_common::derivate_time_serie;
 use crate::proxy_common::offset_time_serie;
 
+/// Marker segment of the virtual dewrapped-bandwidth metrics derived from
+/// `___size___`/`___time___` counter pairs.
+pub(crate) const DEWRAP_SEGMENT: &str = "___bandwidth_dewrap___";
+
+/// Reconstruct wall-clock bandwidth from cumulative `___size___`/`___time___`
+/// counters. The MPI wrapper accounts a call's bytes and duration only when
+/// the call returns, so a burst normally shows up as a spike at the completion
+/// sample. Here each burst is spread back over its estimated wall-clock span
+/// (Δtime divided by the concurrent ranks) so the start point is right and the
+/// value is the aggregate bytes/s during the burst. Derived on demand — the
+/// stored trace is never rewritten.
+pub(crate) fn dewrap_bandwidth(
+    size: &[(f64, f64)],
+    time: &[(f64, f64)],
+    ranks: Option<&[(f64, f64)]>,
+) -> Vec<(f64, f64)> {
+    if size.len() < 2 {
+        return size.iter().map(|(t, _)| (*t, 0.0)).collect();
+    }
+
+    /* Last value at or before ts */
+    let value_at = |serie: &[(f64, f64)], ts: f64| -> Option<f64> {
+        let idx = serie.partition_point(|p| p.0 <= ts);
+        if idx == 0 {
+            None
+        } else {
+            Some(serie[idx - 1].1)
+        }
+    };
+
+    let ts0 = size[0].0;
+    /* Bytes landing in bin k, which spans (size[k-1].0 .. size[k].0] */
+    let mut bytes = vec![0.0f64; size.len()];
+
+    for k in 1..size.len() {
+        let (ts, sz) = size[k];
+        let prev_ts = size[k - 1].0;
+        let ds = sz - size[k - 1].1;
+        if ds <= 0.0 {
+            continue;
+        }
+        let dt = match (value_at(time, ts), value_at(time, prev_ts)) {
+            (Some(cur), Some(prev)) => cur - prev,
+            _ => 0.0,
+        };
+        let n = ranks
+            .and_then(|r| value_at(r, ts))
+            .unwrap_or(1.0)
+            .round()
+            .max(1.0);
+        let start = (ts - dt / n).max(ts0);
+        let span = ts - start;
+        if dt <= 1e-9 || span <= 1e-9 {
+            /* No duration info: keep completion attribution */
+            bytes[k] += ds;
+            continue;
+        }
+        /* Spread ds over the bins overlapping [start, ts] */
+        let mut j = size.partition_point(|p| p.0 <= start).max(1);
+        while j <= k {
+            let lo = size[j - 1].0.max(start);
+            let hi = size[j].0.min(ts);
+            if hi > lo {
+                bytes[j] += ds * (hi - lo) / span;
+            }
+            j += 1;
+        }
+    }
+
+    /* Each point carries the rate of the interval STARTING at its timestamp
+     * (sample-and-hold until the next point); a final zero closes the hold.
+     * This anchors bursts at their reconstructed start instead of one bin
+     * late. */
+    let mut out = Vec::with_capacity(size.len());
+    for k in 1..size.len() {
+        let w = size[k].0 - size[k - 1].0;
+        out.push((size[k - 1].0, if w > 1e-9 { bytes[k] / w } else { 0.0 }));
+    }
+    out.push((size[size.len() - 1].0, 0.0));
+    out
+}
+
 /**********************
  * JSON TRACE SUPPORT *
  **********************/
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct TraceExport {
     pub infos: TraceInfo,
     pub metrics: HashMap<String, Vec<(f64, f64)>>,
@@ -87,7 +174,8 @@ impl TraceExport {
                 let id = if let Some(m) = full_data.counters.get(m) {
                     m.id
                 } else {
-                    unreachable!();
+                    /* Virtual metrics (dewrapped bandwidth) have no stored series */
+                    return None;
                 };
 
                 let mut data = if let Some(d) = full_data.series.get(&id) {
@@ -110,6 +198,11 @@ impl TraceExport {
             self.set(m.clone(), data)?;
             self.set(format!("deriv__{}", m), deriv)?;
         }
+
+        /* Virtual dewrapped-bandwidth metrics are deliberately NOT exported:
+         * FTIO derivates every non-deriv series, which would mangle an
+         * already-derived rate. FTIO reconstructs them itself when passed
+         * --dewrap (via the FTIO custom arguments). */
 
         Ok(())
     }
@@ -329,6 +422,7 @@ struct TraceState {
 
     /// Read state
     trace_data: TraceData,
+
 }
 
 impl TraceState {
@@ -371,7 +465,7 @@ impl TraceState {
         let mut offset = 0;
         loop {
             let mut size: [u8; 8] = [0; 8];
-            fd.read_exact_at(&mut size, offset).unwrap();
+            fd.read_exact_at(&mut size, offset)?;
             let size = u64::from_le_bytes(size);
 
             offset += 8;
@@ -582,6 +676,11 @@ impl TraceState {
     }
 
     fn push(&mut self, counters: Vec<CounterSnapshot>) -> Result<bool, Box<dyn Error>> {
+        /* No bandwidth gauge is stored: the virtual ___bandwidth_dewrap___
+         * metrics (see dewrap_bandwidth) are derived from the size/time
+         * counters on demand and supersede the old ___bandwidth___ gauge,
+         * whose Δsize/Δtime was the per-rank in-call speed with bursts
+         * attributed to their completion sample. */
         let mut new_counters: Vec<TraceFrame> = self.check_counter(&counters);
 
         self.write_frames(&new_counters)?;
@@ -783,7 +882,7 @@ impl Trace {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub(crate) struct TraceInfo {
     pub desc: JobDesc,
     pub size: u64,
@@ -807,27 +906,46 @@ impl TraceInfo {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 struct FtioModelTopFreq {
+    #[serde(default)]
     freq: Vec<f64>,
+    #[serde(default)]
     conf: Vec<f64>,
+    #[serde(default)]
     amp: Vec<f64>,
+    #[serde(default)]
     phi: Vec<f64>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct FtioModel {
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct FtioModel {
+    #[serde(default)]
     metric: String,
+    #[serde(default)]
     dominant_freq: Vec<f64>,
+    #[serde(default)]
     conf: Vec<f64>,
+    #[serde(default)]
     amp: Vec<f64>,
+    #[serde(default)]
     phi: Vec<f64>,
+    #[serde(default)]
     t_start: f64,
+    #[serde(default)]
     t_end: f64,
+    #[serde(default)]
     total_bytes: usize,
+    #[serde(default)]
     ranks: usize,
-    freq: usize,
-    top_freq: FtioModelTopFreq,
+    #[serde(default)]
+    freq: f64,
+    #[serde(default, rename = "top_freqs", alias = "top_freq")]
+    top_freqs: FtioModelTopFreq,
+    #[serde(default)]
+    n_samples: usize,
+    #[serde(default)]
+    wave_names: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -847,6 +965,8 @@ pub(crate) struct TraceView {
     prefix: PathBuf,
     traces: RwLock<HashMap<String, Arc<Trace>>>,
     freq_models: RwLock<HashMap<String, FtioModelStorage>>,
+    // jobid → (metrics processed so far, total metrics)
+    ftio_progress: RwLock<HashMap<String, (usize, usize)>>,
 }
 
 impl TraceView {
@@ -860,6 +980,27 @@ impl TraceView {
         }
 
         models
+    }
+
+    pub fn get_metric_freq_model(&self, jobid: String, metric: String) -> Option<FtioModel> {
+        let mut metric_model: Option<FtioModel> = None;
+
+        if let Some(job_models) = self.get_job_freq_model(jobid) {
+            if let Some(model) = job_models.models.get(&metric) {
+                metric_model = Some(model.clone());
+            }
+        }
+
+        metric_model
+    }
+
+    pub fn get_trace_sizes(&self, jobid: &String) -> Option<(u64, usize)> {
+        if let Some(trace) = self.traces.read().unwrap().get(jobid) {
+            let state = trace.state.lock().unwrap();
+            Some((state.size, state.max_size))
+        } else {
+            None
+        }
     }
 
     fn load_existing_traces(
@@ -895,7 +1036,7 @@ impl TraceView {
     pub(crate) fn clear(&self, desc: &JobDesc) -> Result<(), Box<dyn Error>> {
         let path = Trace::name(&self.prefix, desc);
         if path.is_file() {
-            log::error!("Removing {}", path.to_string_lossy());
+            log::info!("Removing stale trace file {}", path.to_string_lossy());
             remove_file(path)?;
         }
 
@@ -915,11 +1056,23 @@ impl TraceView {
     }
 
     pub(crate) fn metrics(&self, jobid: &String) -> Result<Vec<String>, ProxyErr> {
-        let metrics = if let Some(tr) = self.traces.read().unwrap().get(jobid) {
+        let mut metrics = if let Some(tr) = self.traces.read().unwrap().get(jobid) {
             tr.state.lock().unwrap().metrics()?
         } else {
             return Err(ProxyErr::new("No such jobid"));
         };
+
+        /* Advertise a virtual dewrapped-bandwidth metric per size/time pair */
+        let virtuals: Vec<String> = metrics
+            .iter()
+            .filter(|m| m.contains("___size___"))
+            .filter(|m| {
+                let tname = m.replace("___size___", "___time___");
+                metrics.iter().any(|x| *x == tname)
+            })
+            .map(|m| m.replace("___size___", DEWRAP_SEGMENT))
+            .collect();
+        metrics.extend(virtuals);
 
         Ok(metrics)
     }
@@ -1009,6 +1162,26 @@ impl TraceView {
 
     #[allow(unused)]
     pub(crate) fn plot(&self, jobid: &String, filter: String) -> Result<Vec<(f64, f64)>, ProxyErr> {
+        if filter.contains(DEWRAP_SEGMENT) {
+            let size = TraceView::to_time_serie(
+                &self
+                    .read(jobid, Some(filter.replace(DEWRAP_SEGMENT, "___size___")))?
+                    .time_serie,
+            );
+            let time = TraceView::to_time_serie(
+                &self
+                    .read(jobid, Some(filter.replace(DEWRAP_SEGMENT, "___time___")))?
+                    .time_serie,
+            );
+            /* Prefer the job's own rank count (exact, follows malleability);
+             * fall back to the node-wide gauge */
+            let ranks = self
+                .read(jobid, Some("job_mpi_ranks".to_string()))
+                .or_else(|_| self.read(jobid, Some("proxy_mpi_ranks".to_string())))
+                .ok()
+                .map(|r| TraceView::to_time_serie(&r.time_serie));
+            return Ok(dewrap_bandwidth(&size, &time, ranks.as_deref()));
+        }
         let trace = self.read(jobid, Some(filter))?;
         let ret = TraceView::to_time_serie(&trace.time_serie);
         Ok(ret)
@@ -1038,12 +1211,108 @@ impl TraceView {
         TraceExport::new(self.infos(jobid)?, self)
     }
 
-    pub(crate) fn generate_ftio_model(&self, jobid: &String) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn generate_ftio_model(
+        &self,
+        jobid: &String,
+        ftio_client: Arc<FtioClient>,
+    ) -> Result<(), Box<dyn Error>> {
+        let export = self.export(jobid)?;
+        let total = export.metrics.len();
+
+        if let Ok(mut p) = self.ftio_progress.write() {
+            p.insert(jobid.clone(), (0, total));
+        }
+
+        let result = match ftio_client.send_receive(export) {
+            Ok(ftio_result) => match rmp_serde::from_slice::<Vec<FtioModel>>(&ftio_result) {
+                Ok(models) => {
+                    if let Ok(job_model_ht) = self.freq_models.write().as_mut() {
+                        let job_storage = job_model_ht
+                            .entry(jobid.to_string())
+                            .or_insert(FtioModelStorage::new());
+                        for m in models {
+                            log::debug!("FTIO Model for {}: {:?}", m.metric, m);
+                            job_storage.models.insert(m.metric.to_string(), m);
+                        }
+                    }
+                    true
+                }
+                Err(e) => {
+                    log::error!("Failed to parse FTIO output: {}", e);
+                    false
+                }
+            },
+            Err(e) => {
+                log::error!("ZMQ error: {}", e);
+                false
+            }
+        };
+
+        if let Ok(mut p) = self.ftio_progress.write() {
+            p.insert(jobid.clone(), (total, total));
+        }
+
+        if !result {
+            self.generate_fallback_ftio_model(jobid)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn generate_ftio_model_for_metric(
+        &self,
+        jobid: &String,
+        metric: &String,
+        ftio_client: Arc<FtioClient>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut export = self.export(jobid)?;
+        if metric.contains(DEWRAP_SEGMENT) {
+            /* Virtual metric: FTIO reconstructs it (--dewrap) from the
+             * size/time pair and the rank count */
+            let sname = metric.replace(DEWRAP_SEGMENT, "___size___");
+            let tname = metric.replace(DEWRAP_SEGMENT, "___time___");
+            export
+                .metrics
+                .retain(|k, _| *k == sname || *k == tname || k == "proxy_mpi_ranks");
+        } else {
+            export.metrics.retain(|k, _| k == metric);
+        }
+
+        if export.metrics.is_empty() {
+            return Err(format!("Metric '{}' not found in job '{}'", metric, jobid).into());
+        }
+
+        if let Ok(ftio_result) = ftio_client.send_receive(export) {
+            match rmp_serde::from_slice::<Vec<FtioModel>>(&ftio_result) {
+                Ok(models) => {
+                    if let Ok(job_model_ht) = self.freq_models.write().as_mut() {
+                        let job_storage = job_model_ht
+                            .entry(jobid.to_string())
+                            .or_insert(FtioModelStorage::new());
+                        for m in models {
+                            job_storage.models.insert(m.metric.to_string(), m);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::error!(
+                        "Failed to parse FTIO output for metric {}: {}",
+                        metric,
+                        e
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        Err(format!("ZMQ FTIO unavailable for metric '{}'", metric).into())
+    }
+
+    fn generate_fallback_ftio_model(&self, jobid: &String) -> Result<(), Box<dyn Error>> {
         which::which("admire_proxy_invoke_ftio")?;
 
         let export = self.export(jobid)?;
 
-        // Convert the Rust value into a string to be piped.
         let mut cmd = Command::new("admire_proxy_invoke_ftio")
             .arg("-n")
             .arg("10")
@@ -1053,7 +1322,6 @@ impl TraceView {
 
         let mut child_stdin = cmd.stdin.take().unwrap();
 
-        // The subprocess outputs this string.
         child_stdin
             .write_all(serde_json::to_string(&export)?.as_bytes())
             .unwrap();
@@ -1061,8 +1329,26 @@ impl TraceView {
 
         let output = cmd.wait_with_output()?;
 
+        let output_str = String::from_utf8_lossy(&output.stdout);
+        // admire_proxy_invoke_ftio can print progress/diagnostic lines to stdout
+        // before its result (e.g. "With Arguments: ['--freq', ...]", which itself
+        // contains a '['), and data_to_json() always ends with a single
+        // print(json.dumps(...)) call. Searching for the first '[' in the whole
+        // output can therefore match inside that diagnostic text and hand
+        // serde_json a non-JSON prefix. Prefer the last line that actually starts
+        // with '[' — the real result is always exactly one such line.
+        let candidate = output_str
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with('['))
+            .unwrap_or(&output_str);
+        let json_start = candidate
+            .find('[')
+            .ok_or("JSON array not found in FTIO output")?;
+        let json_part = &candidate[json_start..];
+
         if output.status.success() {
-            match serde_json::from_slice::<Vec<FtioModel>>(&output.stdout) {
+            match serde_json::from_slice::<Vec<FtioModel>>(json_part.as_bytes()) {
                 Ok(models) => {
                     if let Ok(job_model_ht) = self.freq_models.write().as_mut() {
                         let job_storage = job_model_ht
@@ -1071,17 +1357,24 @@ impl TraceView {
 
                         for m in models {
                             log::debug!("FTIO Model for {}: {:?}", m.metric, m);
+
                             job_storage.models.insert(m.metric.to_string(), m);
                         }
                     }
                 }
+
                 Err(e) => {
                     log::error!("Failed to parse FTIO output: {}", e);
                 }
             }
+
+            return Ok(());
         }
 
-        Ok(())
+        Err(ProxyErr::newboxed(format!(
+            "FTIO command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
     }
 
     pub(crate) fn done(&self, job: &JobDesc) -> Result<(), Box<dyn Error>> {
@@ -1097,10 +1390,109 @@ impl TraceView {
         let prefix = check_prefix_dir(prefix, "traces")?;
         let traces = RwLock::new(Self::load_existing_traces(&prefix)?);
         let freq_models = RwLock::new(HashMap::new());
+        let ftio_progress = RwLock::new(HashMap::new());
         Ok(TraceView {
             prefix,
             traces,
             freq_models,
+            ftio_progress,
         })
+    }
+
+    pub fn get_ftio_progress(&self, jobid: &str) -> (usize, usize) {
+        self.ftio_progress
+            .read()
+            .ok()
+            .and_then(|m| m.get(jobid).copied())
+            .unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    fn tmp_path(name: &str) -> PathBuf {
+        env::temp_dir().join(format!("proxy_v2_test_{name}_{}.bin", std::process::id()))
+    }
+
+    // ── offset_of_last_frame_start ───────────────────────────────────────────
+
+    #[test]
+    fn empty_trace_file_returns_err_not_panic() {
+        let path = tmp_path("empty");
+        // Create an empty file
+        File::create(&path).expect("create");
+        let mut fd = File::open(&path).expect("open");
+        let result = TraceState::offset_of_last_frame_start(&mut fd);
+        let _ = remove_file(&path);
+        assert!(result.is_err(), "empty file must return Err, not panic");
+    }
+
+    #[test]
+    fn truncated_trace_file_returns_err_not_panic() {
+        let path = tmp_path("truncated");
+        // Write only 3 bytes — not enough for the 8-byte length prefix
+        std::fs::write(&path, b"abc").expect("write");
+        let mut fd = File::open(&path).expect("open");
+        let result = TraceState::offset_of_last_frame_start(&mut fd);
+        let _ = remove_file(&path);
+        assert!(result.is_err(), "truncated file must return Err, not panic");
+    }
+
+    // ── TraceState write + read round-trip ───────────────────────────────────
+
+    fn make_job_desc() -> JobDesc {
+        JobDesc {
+            jobid: "test-job".to_string(),
+            command: "test".to_string(),
+            size: 1,
+            nodelist: String::new(),
+            partition: String::new(),
+            cluster: String::new(),
+            run_dir: String::new(),
+            start_time: 0,
+            end_time: 0,
+        }
+    }
+
+    #[test]
+    fn single_frame_trace_has_offset_zero() {
+        // Use TraceState::new to ensure the file is written with the correct
+        // append-mode layout that offset_of_last_frame_start expects.
+        let path = tmp_path("single_frame");
+        let job = make_job_desc();
+        {
+            let _state = TraceState::new(&path, &job, 32 * 1024 * 1024).expect("new");
+        }
+        let mut fd = File::open(&path).expect("open");
+        let off = TraceState::offset_of_last_frame_start(&mut fd).expect("offset");
+        let _ = remove_file(&path);
+        assert_eq!(off, 0, "single-frame file must report offset 0");
+    }
+
+    #[test]
+    fn new_trace_state_creates_valid_file() {
+        let path = tmp_path("state_new");
+        let job = make_job_desc();
+        {
+            let _state = TraceState::new(&path, &job, 32 * 1024 * 1024)
+                .expect("TraceState::new");
+            // file must exist and be non-empty
+            assert!(path.exists(), "trace file must exist after new()");
+            assert!(
+                std::fs::metadata(&path).expect("meta").len() > 0,
+                "trace file must be non-empty"
+            );
+        }
+        // offset_of_last_frame_start must not panic or error on a valid file
+        let mut fd = File::open(&path).expect("open");
+        let result = TraceState::offset_of_last_frame_start(&mut fd);
+        let _ = remove_file(&path);
+        assert!(
+            result.is_ok(),
+            "valid trace file must yield Ok offset: {result:?}"
+        );
     }
 }

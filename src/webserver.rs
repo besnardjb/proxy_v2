@@ -11,11 +11,13 @@ use rouille::{Request, Response};
 use serde::Deserialize;
 use static_files::Resource;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::squeue;
+use reqwest::blocking::Client as HttpClient;
 
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
@@ -23,10 +25,14 @@ include!(concat!(env!("OUT_DIR"), "/generated.rs"));
  * WEBSERVER *
  *************/
 
+/// Fallback scrape period when a node cannot be asked for its own.
+const DEFAULT_PERIOD_MS: u64 = 1000;
+
 struct ClientPivot {
     url: String,
     refcount: u32,
     child: Vec<String>,
+    depth: i32,
 }
 
 impl ClientPivot {
@@ -35,6 +41,7 @@ impl ClientPivot {
             url,
             refcount: 0,
             child: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -43,20 +50,38 @@ impl ClientPivot {
         self.child.push(child_url);
     }
 
-    fn is_partial(&self) -> bool {
-        if (self.refcount < 2) && (1 < self.refcount) {
+    fn removefrom(&mut self, child_url: &String) {
+        self.refcount -= 1;
+        self.child.retain(|x| x != child_url);
+    }
+
+    #[allow(unused)]
+    fn is_partial(&self, max_branches: u64) -> bool {
+        if (self.refcount < max_branches as u32) && (0 < self.refcount) {
+            return true;
+        }
+        false
+    }
+
+    #[allow(unused)]
+    fn is_free(&self, max_branches: u64) -> bool {
+        if self.refcount < max_branches as u32 {
             return true;
         }
 
         false
     }
 
-    fn is_free(&self) -> bool {
-        if self.refcount < 2 {
-            return true;
-        }
+    fn set_depth(&mut self, depth: i32) {
+        self.depth = depth;
+    }
 
-        false
+    fn get_depth_if_not_full(&self, max_branches: u64) -> i32 {
+        if self.refcount < max_branches as u32 {
+            return self.depth;
+        } else {
+            return i32::MAX;
+        }
     }
 }
 
@@ -307,8 +332,70 @@ impl Web {
                 WebResponse::BadReq(format!("No such jobid {}", jobid))
             }
         } else {
-            Web::serialize_exporter(&self.factory.get_main())
+            let mut output = match self.factory.get_main().serialize() {
+                Ok(v) => v,
+                Err(e) => return WebResponse::BadReq(e.to_string()),
+            };
+            let count = self.factory.connected_procs.load(std::sync::atomic::Ordering::Relaxed);
+            let ranks = self.factory.mpi_ranks.load(std::sync::atomic::Ordering::Relaxed);
+            let procs_line = format!(
+                "# HELP proxy_connected_procs Number of exporter processes currently connected to this proxy node\n\
+                 # TYPE proxy_connected_procs gauge\n\
+                 proxy_connected_procs {}\n\
+                 # HELP proxy_mpi_ranks Number of MPI ranks currently running on this proxy node\n\
+                 # TYPE proxy_mpi_ranks gauge\n\
+                 proxy_mpi_ranks {}\n",
+                count, ranks
+            );
+            output = output.replace("# EOF\n", &format!("{}\n# EOF\n", procs_line));
+            WebResponse::Text(output)
         }
+    }
+
+    /// Sum a scalar prometheus metric (`<metric_name> <value>`) over this
+    /// proxy and all registered compute proxies.
+    fn sum_cluster_metric(&self, local: usize, metric_name: &str) -> usize {
+        let mut total = local;
+        let prefix = format!("{} ", metric_name);
+        let client = HttpClient::builder()
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .unwrap_or_default();
+        for scrape in self.factory.list_scrapes() {
+            if scrape.ttype() != "Proxy" {
+                continue;
+            }
+            // Proxy scrapes store target_url as "<base>/job"; strip that suffix to get base URL
+            let base = scrape.target_url().trim_end_matches("/job");
+            let url = format!("{}/metrics", base);
+            if let Ok(resp) = client.get(&url).send() {
+                if let Ok(body) = resp.text() {
+                    for line in body.lines() {
+                        if line.starts_with('#') {
+                            continue;
+                        }
+                        if let Some(val_str) = line.strip_prefix(&prefix) {
+                            if let Ok(n) = val_str.trim().parse::<usize>() {
+                                total += n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    fn handle_procs(&self, _req: &Request) -> WebResponse {
+        let local = self.factory.connected_procs.load(std::sync::atomic::Ordering::Relaxed);
+        let total = self.sum_cluster_metric(local, "proxy_connected_procs");
+        WebResponse::Native(Response::json(&total))
+    }
+
+    fn handle_ranks(&self, _req: &Request) -> WebResponse {
+        let local = self.factory.mpi_ranks.load(std::sync::atomic::Ordering::Relaxed);
+        let total = self.sum_cluster_metric(local, "proxy_mpi_ranks");
+        WebResponse::Native(Response::json(&total))
     }
 
     fn handle_queue(&self, _req: &Request) -> WebResponse {
@@ -377,6 +464,20 @@ impl Web {
         WebResponse::BadReq("No job GET parameter passed".to_string())
     }
 
+    fn handle_tracesize(&self, req: &Request) -> WebResponse {
+        if let Some(jobid) = req.get_param("jobid") {
+            match self.factory.trace_store.get_trace_sizes(&jobid) {
+                Some(size) => {
+                    return WebResponse::Native(Response::json(&size));
+                }
+                None => {
+                    return WebResponse::BadReq(format!("No such jobid {}", jobid));
+                }
+            }
+        }
+        WebResponse::BadReq("No job GET parameter passed".to_string())
+    }
+
     fn handle_traceplot(&self, req: &Request) -> WebResponse {
         #[derive(Deserialize)]
         struct Plotdef {
@@ -436,6 +537,44 @@ impl Web {
         WebResponse::Native(Response::json(&scrapes))
     }
 
+    /// True if the given host:port is already attached to the proxy tree as
+    /// seen from this node: scraped directly, or recorded by /pivot as the
+    /// child of a DIFFERENT parent. A proxy with two parents gets its
+    /// metrics summed twice at the root, so joins must be idempotent — but
+    /// the follow-up join a freshly pivoted proxy sends to its assigned
+    /// parent (possibly this very node) must still go through.
+    fn already_in_tree(&self, hostport: &String) -> bool {
+        if self.factory.has_scrape(hostport) {
+            return true;
+        }
+        let me = self.url();
+        let clients = self.known_client.lock().unwrap_or_else(|e| e.into_inner());
+        clients
+            .iter()
+            .any(|c| c.url != me && c.child.iter().any(|ch| ch == hostport))
+    }
+
+    fn join_one(&self, to: &String, period: u64) -> Result<String, String> {
+        if self.already_in_tree(to) {
+            return Ok(format!(
+                "{} is already part of the proxy tree, not adding it again",
+                to
+            ));
+        }
+
+        ExporterFactory::add_scrape(self.factory.clone(), to, period)
+            .map_err(|e| format!("Failed to add {} for scraping : {}", to, e))?;
+
+        /* Record the manual join in the pivot bookkeeping so later
+         * /pivot placements and duplicate /join calls see it */
+        let mut clients = self.known_client.lock().unwrap_or_else(|e| e.into_inner());
+        let mut nc = ClientPivot::new(to.clone());
+        nc.set_depth(1);
+        clients.push(nc);
+
+        Ok(format!("Added {} for scraping", to))
+    }
+
     fn handle_join(&self, req: &Request) -> WebResponse {
         let to = req.get_param("to");
 
@@ -456,11 +595,136 @@ impl Web {
             None => 1000,
         };
 
-        if let Err(e) = ExporterFactory::add_scrape(self.factory.clone(), &to, period) {
-            return WebResponse::BadReq(format!("Failed to add {} for scraping : {}", to, e));
+        match self.join_one(&to, period) {
+            Ok(msg) => WebResponse::Success(msg),
+            Err(e) => WebResponse::BadReq(e),
+        }
+    }
+
+    fn handle_join_multiple(&self, req: &Request) -> WebResponse {
+        let to = req.get_param("to");
+
+        if to.is_none() {
+            return WebResponse::BadReq("No to parameter passed".to_string());
         }
 
-        WebResponse::Success(format!("Added {} for scraping", to))
+        let to = to.unwrap();
+
+        if to.contains("http") {
+            return WebResponse::BadReq(
+                "To should not be an URL (with http://) but host:port".to_string(),
+            );
+        }
+
+        // Split multiple targets by &
+        let targets: Vec<&str> = to.split('&').collect();
+
+        // Split periods by & if provided
+        let periods: Vec<u64> = match req.get_param("period") {
+            Some(p) => p
+                .split('&')
+                .map(|s| s.parse::<u64>().unwrap_or(1000))
+                .collect(),
+            None => vec![1000; targets.len()],
+        };
+
+        for (i, target) in targets.iter().enumerate() {
+            let period = if i < periods.len() { periods[i] } else { 1000 };
+
+            if let Err(e) = self.join_one(&target.to_string(), period) {
+                return WebResponse::BadReq(e);
+            }
+        }
+
+        WebResponse::Success(format!("Added the following nodes for scraping: {}", to))
+    }
+
+    // recursive function to add a node to the subtree for binomial topology
+    fn add_node_to_subtree(
+        &self,
+        clients: &mut Vec<ClientPivot>,
+        order: u32,
+        client_url: String,
+    ) -> Option<String> {
+        if order == 0 {
+            return Some(client_url);
+        }
+
+        let children: Vec<String> = {
+            let client = clients.iter_mut().find(|c| c.url == client_url).unwrap();
+            client.child.clone()
+        };
+
+        let mut subtrees: Vec<(String, u32)> = Vec::new();
+
+        for child_url in &children {
+            if let Some(child_client) = clients.iter().find(|c| &c.url == child_url) {
+                let subtree_size = self.get_subtree_size(clients, child_client);
+                subtrees.push((child_url.clone(), subtree_size as u32));
+            }
+        }
+
+        let mut found = String::new();
+
+        for i in 0..order {
+            if !found.is_empty() {
+                subtrees.retain(|(u, _)| u != &found);
+            }
+            found.clear();
+
+            for (subtree_url, subtree_size) in &subtrees {
+                if *subtree_size == 2u32.pow(i) {
+                    found = subtree_url.clone();
+                    break;
+                }
+            }
+
+            if !found.is_empty() {
+                continue;
+            }
+
+            for (subtree_url, subtree_size) in &subtrees {
+                if *subtree_size < 2u32.pow(i) {
+                    return self.add_node_to_subtree(clients, i, subtree_url.clone());
+                }
+            }
+        }
+
+        Some(client_url)
+    }
+
+    // recursive function to get size of the subtree
+    fn get_subtree_size(&self, clients: &Vec<ClientPivot>, client: &ClientPivot) -> u64 {
+        let mut size = 1;
+
+        for child_url in &client.child {
+            if let Some(child_client) = clients.iter().find(|c| &c.url == child_url) {
+                size += self.get_subtree_size(clients, child_client);
+            }
+        }
+
+        size
+    }
+
+    // Find the target node to connect to based on the topology
+    fn get_target_node(
+        &self,
+        clients: &mut Vec<ClientPivot>,
+        max_branches: u64,
+    ) -> String {
+        if max_branches == 0 {
+            let (root_refcount, root_url) = {
+                let root = clients.iter_mut().find(|v| v.url == self.url()).unwrap();
+
+                (root.refcount, root.url.clone())
+            };
+            let target_url = self.add_node_to_subtree(clients, root_refcount, root_url.clone());
+            return target_url.unwrap();
+        } else {
+            return clients
+                .iter_mut()
+                .min_by_key(|v| v.get_depth_if_not_full(max_branches)).unwrap().url.clone();
+        }
     }
 
     fn handle_pivot(&self, req: &Request) -> WebResponse {
@@ -478,32 +742,49 @@ impl Web {
             );
         }
 
-        let mut clients = self.known_client.lock().unwrap();
+        let max_branches = self.factory.branches;
 
-        let mut target = clients.iter_mut().find(|v| v.is_partial());
+        let mut clients = self.known_client.lock().unwrap_or_else(|e| e.into_inner());
+
+        /* Idempotence: if this proxy already registered (e.g. it was joined
+         * manually or it re-pivots after a reconnect), return its existing
+         * parent instead of mapping it a second time — a node with two
+         * parents is double counted at the root */
+        if self.factory.has_scrape(&from) {
+            return WebResponse::Success(self.url());
+        }
+        if let Some(parent) = clients.iter().find(|c| c.child.iter().any(|ch| ch == &from)) {
+            return WebResponse::Success(parent.url.clone());
+        }
+
+        // Find the target parent node
+
+        let target_url = self.get_target_node(&mut clients, max_branches);
+        let target = clients.iter_mut().find(|v| v.url == target_url);
+
+        /* let mut target = clients.iter_mut().find(|v| v.is_partial());
 
         if target.is_none() {
             target = clients.iter_mut().find(|v| v.is_free());
-        }
+        } */
 
         let resp: WebResponse;
+        let mut depth = -1;
 
         if let Some(target) = target {
             target.mapto(from.to_string());
 
-            log::info!(
-                "Pivot response to {} is {} with ref {}",
-                from,
-                target.url,
-                target.refcount
-            );
+            depth = target.depth + 1;
 
             resp = WebResponse::Success(target.url.to_string());
         } else {
             resp = WebResponse::BadReq("Did not match any server".to_string());
         }
 
-        clients.push(ClientPivot::new(from));
+        let mut new_client = ClientPivot::new(from);
+        new_client.set_depth(depth);
+
+        clients.push(new_client);
 
         resp
     }
@@ -511,7 +792,7 @@ impl Web {
     fn handle_topo(&self, _req: &Request) -> WebResponse {
         let mut resp: Vec<(String, String)> = Vec::new();
 
-        for c in self.known_client.lock().unwrap().iter() {
+        for c in self.known_client.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             for t in &c.child {
                 resp.push((c.url.clone(), t.clone()))
             }
@@ -522,6 +803,192 @@ impl Web {
         }
 
         WebResponse::Native(Response::json(&resp))
+    }
+
+    /// Core TBON repair logic: removes `target_url` from `from_url`'s children and
+    /// finds a replacement node to stitch the tree back together.
+    /// Returns (replacement_url, period) on success, or an error response.
+    fn repair_tbon(&self, from_url: &str, target_url: &str) -> WebResponse {
+        let mut clients = self.known_client.lock().unwrap_or_else(|e| e.into_inner());
+
+        let from_pos = match clients.iter().position(|v| v.url == from_url) {
+            Some(p) => p,
+            None => return WebResponse::BadReq(format!("No such from client {}", from_url)),
+        };
+
+        clients[from_pos].removefrom(&target_url.to_string());
+
+        let mut replacement_url = String::new();
+
+        if let Some(target_pos) = clients.iter().position(|v| v.url == target_url) {
+            if clients[target_pos].refcount != 0 {
+                let replacement_pos = clients
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| v.depth)
+                    .map(|(i, _)| i);
+
+                if let Some(replacement_pos) = replacement_pos {
+                    replacement_url = clients[replacement_pos].url.clone();
+
+                    if !clients[target_pos].child.contains(&replacement_url) {
+                        if let Some(parent_pos) = clients
+                            .iter()
+                            .position(|v| v.child.contains(&replacement_url))
+                        {
+                            clients[parent_pos].removefrom(&replacement_url);
+                            let req_url = format!(
+                                "http://{}/disconnect?target={}",
+                                clients[parent_pos].url, replacement_url
+                            );
+                            let _resp = ApiResponse::query(&req_url);
+                        }
+                    }
+
+                    clients[from_pos].mapto(replacement_url.clone());
+                    let depth = clients[from_pos].depth + 1;
+                    clients[replacement_pos].set_depth(depth);
+
+                    let mut children: Vec<String> = clients[target_pos].child.clone();
+                    children.retain(|x| x != &replacement_url);
+
+                    for child in children.iter().cloned() {
+                        clients[replacement_pos].mapto(child);
+                    }
+
+                    let children_param = children.join("&");
+                    let mut periods: Vec<String> = Vec::new();
+                    for child in &children {
+                        let period_url = format!("http://{}/period", child);
+                        let resp = ApiResponse::query(&period_url);
+                        periods.push(if let Ok(r) = resp { r.operation } else { "1000".to_string() });
+                    }
+                    let periods_param = periods.join("&");
+
+                    let req_url = format!(
+                        "http://{}/join/multiple?to={}&period={}",
+                        replacement_url, children_param, periods_param
+                    );
+                    let _resp = ApiResponse::query(&req_url);
+                }
+            }
+        }
+
+        clients.retain(|x| x.url != target_url);
+
+        if replacement_url.is_empty() {
+            return WebResponse::Success("Unresponsive node removed!".to_string());
+        }
+
+        let period_url = format!("http://{}/period", replacement_url);
+        let period = ApiResponse::query(&period_url)
+            .map(|r| r.operation)
+            .unwrap_or_else(|_| "1000".to_string());
+        WebResponse::Success(replacement_url + "&" + &period)
+    }
+
+    fn handle_remove(&self, req: &Request) -> WebResponse {
+        let from_url = req.get_param("from");
+        if from_url.is_none() {
+            return WebResponse::BadReq("No from parameter passed".to_string());
+        }
+        let from_url: String = from_url.unwrap();
+        if from_url.contains("http") {
+            return WebResponse::BadReq(
+                "From should not be an URL (with http://) but host:port".to_string(),
+            );
+        }
+
+        let target_url = req.get_param("target");
+        if target_url.is_none() {
+            return WebResponse::BadReq("No target parameter passed".to_string());
+        }
+        let target_url: String = target_url.unwrap();
+        if target_url.contains("http") {
+            return WebResponse::BadReq(
+                "Target should not be an URL (with http://) but host:port".to_string(),
+            );
+        }
+
+        self.repair_tbon(&from_url, &target_url)
+    }
+
+    /// Called by a node that is about to leave gracefully.
+    /// The root finds the departing node's parent, triggers immediate TBON repair,
+    /// and pushes the replacement directly to the parent — no scrape timeout needed.
+    fn handle_leave(&self, req: &Request) -> WebResponse {
+        let from = req.get_param("from");
+        if from.is_none() {
+            return WebResponse::BadReq("No from parameter passed".to_string());
+        }
+        let from: String = from.unwrap();
+
+        let parent_url: Option<String> = {
+            let clients = self.known_client.lock().unwrap_or_else(|e| e.into_inner());
+            clients.iter().find(|c| c.child.contains(&from)).map(|c| c.url.clone())
+        };
+
+        let parent_url = match parent_url {
+            Some(p) => p,
+            None => {
+                log::info!("Leave from {} — not in TBON or is root, ignoring", from);
+                return WebResponse::Success(format!("Node {} not tracked in TBON", from));
+            }
+        };
+
+        // Disconnect the leaving node from its parent's scrape list
+        let disconnect_url = format!("http://{}/disconnect?target={}", parent_url, from);
+        let _ = ApiResponse::query(&disconnect_url);
+
+        // Repair the TBON: find a replacement and wire it in
+        let repair_resp = self.repair_tbon(&parent_url, &from);
+
+        // If repair found a replacement, tell the parent to start scraping it
+        if let WebResponse::Success(ref payload) = repair_resp {
+            let parts: Vec<&str> = payload.split('&').collect();
+            if parts.len() == 2 && !parts[0].is_empty() {
+                let replacement = parts[0];
+                let period = parts[1];
+                let join_url = format!(
+                    "http://{}/join?to={}&period={}",
+                    parent_url, replacement, period
+                );
+                let _ = ApiResponse::query(&join_url);
+                log::info!(
+                    "Graceful leave: {} departed, {} wired to parent {}",
+                    from, replacement, parent_url
+                );
+            }
+        }
+
+        WebResponse::Success(format!("Node {} left gracefully", from))
+    }
+
+    // Remove the proxy from the scrape list
+    fn handle_disconnect(&self, req: &Request) -> WebResponse {
+        let target_url = req.get_param("target");
+        if target_url.is_none() {
+            return WebResponse::BadReq("No target parameter passed".to_string());
+        }
+
+        let mut target_url: String = target_url.unwrap().clone();
+
+        if !target_url.contains("http") {
+            target_url = format!("http://{}/job", target_url);
+        }
+        if let Err(e) = ExporterFactory::remove_scrape(self.factory.clone(), &target_url) {
+            return WebResponse::BadReq(format!("Failed to remove {}: {}", target_url, e));
+        }
+
+        WebResponse::Success(format!("Removed {} from scraping", target_url))
+    }
+
+    // Get period of the Exporter Factory
+    fn handle_period(&self, _req: &Request) -> WebResponse {
+        println!("Handling period request");
+        let period = self.factory.period.read().unwrap();
+        println!("Period is {}", *period);
+        WebResponse::Success(period.to_string())
     }
 
     fn handle_job(&self, req: &Request) -> WebResponse {
@@ -665,13 +1132,266 @@ impl Web {
 
     fn handle_ftio_get_model(&self, req: &Request) -> WebResponse {
         if let Some(jobid) = req.get_param("jobid") {
-            if let Some(model) = self.factory.trace_store.get_job_freq_model(jobid) {
-                return WebResponse::Native(Response::json(&model));
-            } else {
-                return WebResponse::BadReq("No such jobid".to_string());
+            if let Some(metricid) = req.get_param("metricid") {
+                let derivate: String;
+                if let Some(deriv) = req.get_param("derivate") {
+                    derivate = deriv;
+                } else {
+                    derivate = "".to_string();
+                }
+                if let Some(model) = self
+                    .factory
+                    .trace_store
+                    .get_metric_freq_model(jobid, derivate + &metricid)
+                {
+                    return WebResponse::Native(Response::json(&model));
+                } else {
+                    return WebResponse::BadReq(
+                        "This jobid or metric does not have a ftio model stored".to_string(),
+                    );
+                }
             }
         }
         WebResponse::BadReq("A GET parameter for a reference jobid must be passed".to_string())
+
+        /* if let Some(jobid) = req.get_param("jobid") {
+                if let Some(model) = self.factory.trace_store.get_job_freq_model(jobid) {
+                    return WebResponse::Native(Response::json(&model));
+                } else {
+                    return WebResponse::BadReq("No such jobid".to_string());
+                }
+        }
+        WebResponse::BadReq("A GET parameter for a reference jobid must be passed".to_string()) */
+    }
+
+    fn handle_ftio_get_args(&self, req: &Request) -> WebResponse {
+        match req.method() {
+            "GET" => {
+                let args = self.factory.ftio_client.get_arguments();
+                WebResponse::Native(Response::json(&*args))
+            }
+            "POST" | "PUT" => match rouille::input::json_input::<crate::ftio::FtioArguments>(req) {
+                Ok(new_args) => {
+                    let output_store = self.factory.ftio_client.server_logs.clone();
+                    let mut logs = output_store.write().unwrap();
+                    logs.push(format!("FTIO arguments saved: {:?}", new_args));
+                    self.factory.ftio_client.set_arguments(new_args);
+                    WebResponse::Success("FTIO args updated".to_string())
+                }
+                Err(e) => {
+                    let output_store = self.factory.ftio_client.server_logs.clone();
+                    let mut logs = output_store.write().unwrap();
+                    logs.push(format!("Failed to save FTIO arguments: {}", e));
+                    WebResponse::BadReq(format!("Invalid FTIO args JSON: {}", e))
+                }
+            },
+            _ => WebResponse::BadReq("Unsupported method".to_string()),
+        }
+    }
+
+    fn handle_ftio_modified_args(&self, req: &Request) -> WebResponse {
+        let badreq = |msg: &str| WebResponse::BadReq(msg.to_string());
+
+        if let Some(jobid) = req.get_param("jobid") {
+            if let Some(metricid) = req.get_param("metricid") {
+                let derivate: String;
+                if let Some(deriv) = req.get_param("derivate") {
+                    derivate = deriv;
+                } else {
+                    derivate = "".to_string();
+                }
+                if let Some(args_str) = req.get_param("args") {
+                    let modified_args =
+                        match serde_json::from_str::<crate::ftio::FtioArguments>(&args_str) {
+                            Ok(v) => v,
+                            Err(e) => return badreq(&format!("Invalid FTIO args JSON: {}", e)),
+                        };
+
+                    let export = match self.factory.trace_store.export(&jobid) {
+                        Ok(v) => v,
+                        Err(_) => return badreq("Could not export trace data"),
+                    };
+
+                    let values = match export.metrics.get(&(derivate.clone() + &metricid)) {
+                        Some(v) => v,
+                        None => {
+                            return badreq(&format!(
+                                "Metric '{}' not found",
+                                &(derivate + &metricid)
+                            ))
+                        }
+                    };
+
+                    let mut single_metric = HashMap::new();
+                    single_metric.insert(derivate.clone() + &metricid, values.clone());
+
+                    let ftio_result = match self
+                        .factory
+                        .ftio_client
+                        .send_receive_modified(modified_args, single_metric)
+                    {
+                        Ok(data) => data,
+                        Err(e) => return badreq(&format!("FTIO processing error: {}", e)),
+                    };
+
+                    let decoded: Vec<crate::trace::FtioModel> =
+                        match rmp_serde::from_slice(&ftio_result) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return badreq(&format!("Failed to decode FTIO output: {}", e))
+                            }
+                        };
+
+                    return WebResponse::Native(Response::json(&decoded[0]));
+                }
+            }
+        }
+        return WebResponse::BadReq(
+            "A GET parameter for jobid, metricid and args must be passed".to_string(),
+        );
+    }
+
+    fn handle_ftio_logs(&self, _req: &Request) -> WebResponse {
+        let logs = self.factory.ftio_client.get_logs();
+        WebResponse::Native(Response::json(&logs))
+    }
+
+    fn handle_ftio_port(&self, req: &Request) -> WebResponse {
+        match req.method() {
+            "GET" => {
+                if let Some(port) = self.factory.ftio_client.get_port() {
+                    WebResponse::Success(port.to_string())
+                } else {
+                    WebResponse::BadReq("FTIO port not set".to_string())
+                }
+            }
+            "POST" | "PUT" => match rouille::input::json_input::<serde_json::Value>(req) {
+                Ok(body) => {
+                    if let Some(port_str) = body.get("port").and_then(|v| v.as_str()) {
+                        match self.factory.ftio_client.send_new_address(port_str) {
+                            Ok(_) => WebResponse::Success("FTIO port updated".to_string()),
+                            Err(e) => {
+                                WebResponse::BadReq(format!("Failed to set FTIO port: {}", e))
+                            }
+                        }
+                    } else {
+                        WebResponse::BadReq("No 'port' field in JSON".to_string())
+                    }
+                }
+                Err(e) => WebResponse::BadReq(format!("Invalid JSON body: {}", e)),
+            },
+            _ => WebResponse::BadReq("Unsupported method".to_string()),
+        }
+    }
+
+    fn handle_ftio_all_models(&self, req: &Request) -> WebResponse {
+        if let Some(jobid) = req.get_param("jobid") {
+            if let Some(models) = self.factory.trace_store.get_job_freq_model(jobid) {
+                return WebResponse::Native(Response::json(&models));
+            }
+            return WebResponse::BadReq(
+                "No FTIO models stored for this job — press Run Analysis".to_string(),
+            );
+        }
+        WebResponse::BadReq("jobid parameter required".to_string())
+    }
+
+    fn handle_ftio_run_all(&self, req: &Request) -> WebResponse {
+        if req.method() != "POST" {
+            return WebResponse::BadReq("POST required".to_string());
+        }
+        let jobid = match req.get_param("jobid") {
+            Some(j) => j,
+            None => return WebResponse::BadReq("jobid parameter required".to_string()),
+        };
+        // Only one FTIO analysis at a time per proxy process: the periodic
+        // background scrape (scrapper::scrape_ftio) uses this same guard, so an
+        // on-demand request that ignored it could race the ZMQ REQ/REP
+        // round-trip against a scrape already in flight and hit a send timeout.
+        use std::sync::atomic::Ordering;
+        if self
+            .factory
+            .ftio_client
+            .in_flight
+            .swap(true, Ordering::SeqCst)
+        {
+            return WebResponse::BadReq(
+                "An FTIO analysis is already running on this proxy — try again shortly"
+                    .to_string(),
+            );
+        }
+        let result = self
+            .factory
+            .trace_store
+            .generate_ftio_model(&jobid, self.factory.ftio_client.clone());
+        self.factory
+            .ftio_client
+            .in_flight
+            .store(false, Ordering::SeqCst);
+        match result {
+            Ok(_) => {
+                if let Some(models) = self.factory.trace_store.get_job_freq_model(jobid) {
+                    return WebResponse::Native(Response::json(&models));
+                }
+                WebResponse::BadReq("FTIO ran but no models were stored".to_string())
+            }
+            Err(e) => WebResponse::BadReq(format!("FTIO analysis failed: {}", e)),
+        }
+    }
+
+    fn handle_ftio_run_metric(&self, req: &Request) -> WebResponse {
+        if req.method() != "POST" {
+            return WebResponse::BadReq("POST required".to_string());
+        }
+        let jobid = match req.get_param("jobid") {
+            Some(j) => j,
+            None => return WebResponse::BadReq("jobid parameter required".to_string()),
+        };
+        let metric = match req.get_param("metric") {
+            Some(m) => m,
+            None => return WebResponse::BadReq("metric parameter required".to_string()),
+        };
+        // Same in-flight guard as handle_ftio_run_all — see comment there.
+        use std::sync::atomic::Ordering;
+        if self
+            .factory
+            .ftio_client
+            .in_flight
+            .swap(true, Ordering::SeqCst)
+        {
+            return WebResponse::BadReq(
+                "An FTIO analysis is already running on this proxy — try again shortly"
+                    .to_string(),
+            );
+        }
+        let result = self.factory.trace_store.generate_ftio_model_for_metric(
+            &jobid,
+            &metric,
+            self.factory.ftio_client.clone(),
+        );
+        self.factory
+            .ftio_client
+            .in_flight
+            .store(false, Ordering::SeqCst);
+        match result {
+            Ok(_) => WebResponse::Native(Response::json(
+                &serde_json::json!({"ok": true, "metric": metric}),
+            )),
+            Err(e) => {
+                WebResponse::BadReq(format!("FTIO analysis failed for {}: {}", metric, e))
+            }
+        }
+    }
+
+    fn handle_ftio_progress(&self, req: &Request) -> WebResponse {
+        let jobid = match req.get_param("jobid") {
+            Some(j) => j,
+            None => return WebResponse::BadReq("jobid parameter required".to_string()),
+        };
+        let (processed, total) = self.factory.trace_store.get_ftio_progress(&jobid);
+        WebResponse::Native(Response::json(
+            &serde_json::json!({"processed": processed, "total": total}),
+        ))
     }
 
     fn handle_extrap_get_model(&self, req: &Request) -> WebResponse {
@@ -933,6 +1653,8 @@ impl Web {
                 "accumulate" => self.handle_accumulate(request),
                 "push" => self.handle_push(request),
                 "metrics" => self.handle_metrics(request),
+                "procs" => self.handle_procs(request),
+                "ranks" => self.handle_ranks(request),
                 "job" => match resource.as_str() {
                     "list" => self.handle_joblist(request),
                     "" => self.handle_job(request),
@@ -948,7 +1670,9 @@ impl Web {
                     "read" => self.handle_traceread(request),
                     "plot" => self.handle_traceplot(request),
                     "metrics" => self.handle_tracemetrics(request),
+                    "size" => self.handle_tracesize(request),
                     "json" => self.handle_get_json_trace(request),
+                    "ftio" => self.handle_ftio_get_model(request),
                     _ => WebResponse::BadReq(url),
                 },
                 "profiles" => match resource.as_str() {
@@ -960,10 +1684,20 @@ impl Web {
                     _ => WebResponse::BadReq(url),
                 },
                 "model" => match resource.as_str() {
-                    "ftio" => self.handle_ftio_get_model(request),
                     "download" => self.handle_extrap_get_jsonl(request),
                     "get" => self.handle_extrap_get_model(request),
                     "plot" => self.handle_extrap_plot_model(request),
+                    _ => WebResponse::BadReq(url),
+                },
+                "ftio" => match resource.as_str() {
+                    "args" => self.handle_ftio_get_args(request),
+                    "modified_args" => self.handle_ftio_modified_args(request),
+                    "logs" => self.handle_ftio_logs(request),
+                    "port" => self.handle_ftio_port(request),
+                    "all_models" => self.handle_ftio_all_models(request),
+                    "run_all" => self.handle_ftio_run_all(request),
+                    "run_metric" => self.handle_ftio_run_metric(request),
+                    "progress" => self.handle_ftio_progress(request),
                     _ => WebResponse::BadReq(url),
                 },
                 "pivot" => self.handle_pivot(request),
@@ -971,8 +1705,13 @@ impl Web {
                 "join" => match resource.as_str() {
                     "" => self.handle_join(request),
                     "list" => self.handle_join_list(request),
+                    "multiple" => self.handle_join_multiple(request),
                     _ => WebResponse::BadReq(url),
                 },
+                "remove" => self.handle_remove(request),
+                "leave" => self.handle_leave(request),
+                "disconnect" => self.handle_disconnect(request),
+                "period" => self.handle_period(request),
                 "alarms" => match resource.as_str() {
                     "" => self.handle_alarms(request),
                     "add" => self.handle_add_alarms(request),

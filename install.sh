@@ -38,18 +38,41 @@ check_dir()
 	fi
 }
 
-if test $# = 1; then
-	echo "Installing in  ${1}"
-	PREFIX="${1}"
-else
-	error_out "Please provide an install prefix: $0 [PREFIX]"
+STRACE_ONLY=0
+PREFIX=""
+for arg in "$@"; do
+	case "$arg" in
+		--strace-only) STRACE_ONLY=1 ;;
+		*) PREFIX="$arg" ;;
+	esac
+done
+
+if test -z "${PREFIX}"; then
+	error_out "An install prefix is required.
+
+Usage: $0 <PREFIX> [--strace-only]
+
+  <PREFIX>         where to install (created if missing), e.g. \$HOME/metric-proxy
+                   binaries land in <PREFIX>/bin, libraries in <PREFIX>/lib
+  --strace-only    rebuild only the strace exporter (skips the Rust build)
+
+Example:
+  $0 \$HOME/metric-proxy
+  export PATH=\$HOME/metric-proxy/bin:\$PATH
+  export LD_LIBRARY_PATH=\$HOME/metric-proxy/lib:\$LD_LIBRARY_PATH"
 fi
+echo "Installing in ${PREFIX}"
 
 if test ! -d "${PREFIX}"; then
 	mkdir "${PREFIX}" || error_out "Failed to create ${PREFIX} directory"
 fi
 
+# Root of Package (needed by both the full build and --strace-only)
+DIRNAME=$(dirname "$0")
+SOURCE_ROOT="$(readlink -f "${DIRNAME}")"
+export SOURCE_ROOT
 
+if test "${STRACE_ONLY}" = "0"; then
 
 header "Locate Rust Dependency"
 
@@ -67,24 +90,18 @@ fi
 
 header "Build Project"
 
-
-# Root of Package
-DIRNAME=$(dirname "$0")
-SOURCE_ROOT="$(readlink -f "${DIRNAME}")"
-export SOURCE_ROOT
-
 cargo build --release || error_out "Failed to build package see previous errors"
 cargo install --path "${SOURCE_ROOT}" --root "${PREFIX}" || error_out "Failed to install rust package"
 
 # The Build Directory
 BUILD_SOURCE_ROOT=""
 
-if test -d "$SOURCE_ROOT/target/debug"; then
-	BUILD_SOURCE_ROOT="$SOURCE_ROOT/target/debug"
-elif test -d "$SOURCE_ROOT/target/release"; then
+if test -f "$SOURCE_ROOT/target/release/libproxyclient.so"; then
 	BUILD_SOURCE_ROOT="$SOURCE_ROOT/target/release"
+elif test -f "$SOURCE_ROOT/target/debug/libproxyclient.so"; then
+	BUILD_SOURCE_ROOT="$SOURCE_ROOT/target/debug"
 else
-	error_out "Cannot locate build, did 'cargo build' succeed ?"
+	error_out "Cannot locate libproxyclient.so, did 'cargo build --release' succeed ?"
 fi
 
 echo "Using Build directory ${BUILD_SOURCE_ROOT}"
@@ -134,8 +151,6 @@ header "Detecting build dependencies"
 
 # Detect Python
 
-PYTHON=""
-
 if test -z "$PYTHON"; then
 	if locate_bin "python3"; then
 		PYTHON="python3"
@@ -149,8 +164,6 @@ fi
 echo "Using Python : ${PYTHON}"
 
 # Detect MPICC
-
-MPICC=""
 
 if test -z "$MPICC"; then
 	if locate_bin "mpicc"; then
@@ -176,7 +189,7 @@ assert_is_file "$MPI_WRAPPER_SOURCES"
 
 MPI_WRAPPERS_C="${BUILDTEMP}/mpi_wrappers.c"
 
-"${PYTHON}" "${MPIWRAP}"  -f "${MPI_WRAPPER_SOURCES}" > "${MPI_WRAPPERS_C}" || error_out "Failed to generate MPI wrappers"
+"${PYTHON}" "${MPIWRAP}" -c "${MPICC}" -f "${MPI_WRAPPER_SOURCES}" > "${MPI_WRAPPERS_C}" || error_out "Failed to generate MPI wrappers"
 
 if test -f "${MPI_WRAPPERS_C}"; then
 	echo "Successfully generated MPI wrapper sources"
@@ -187,13 +200,10 @@ fi
 header "Compiling MPI Wrappers"
 
 MPI_WRAPPER_LIB="${PREFIX}/lib/libmetricproxy-exporter-mpi.so"
-"${MPICC}" "-I${PREFIX}/include/" "-I${SOURCE_ROOT}/exporters/mpi/" "-L${PREFIX}/lib" "-Wl,-rpath=${PREFIX}/lib" -shared -fpic "${MPI_WRAPPERS_C}" -lproxyclient -o "${MPI_WRAPPER_LIB}"
+"${MPICC}" "-I${PREFIX}/include/" "-I${SOURCE_ROOT}/exporters/mpi/" "-L${PREFIX}/lib" "-Wl,-rpath=${PREFIX}/lib" -shared -fpic "${MPI_WRAPPERS_C}" -lproxyclient -o "${MPI_WRAPPER_LIB}" || error_out "Failed to compile MPI wrappers library see previous errors"
+echo "Successfully generated MPI wrapper library"
 
-if test -f "${MPI_WRAPPER_LIB}"; then
-	echo "Successfully generated MPI wrapper library"
-else
-	error_out "Failed to generate MPI wrappers library"
-fi
+fi  # end if STRACE_ONLY = 0
 
 #
 # Deploy the Modified Strace
@@ -201,16 +211,21 @@ fi
 	header "Deploying Modified Strace"
 
 
-	if test ! -f "${PREFIX}/bin/proxy_exporter_strace"; then
+	if test ! -f "${PREFIX}/bin/proxy_exporter_strace" || test "${STRACE_ONLY}" = "1"; then
 
 	export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig/:$PKG_CONFIG_PATH"
 
 	cd "${SOURCE_ROOT}/exporters/strace/" || error_out "Failed to enter strace sourcedir"
-	./bootstrap || error_out "Failed to bootstrap strace"
+	# The vendored strace tree ships a generated ./configure. Only bootstrap
+	# when it is missing: ./bootstrap is not idempotent and re-running it over
+	# an already-generated tree fails (and dirties the checked-in autotools files).
+	if test ! -x ./configure; then
+		./bootstrap || error_out "Failed to bootstrap strace"
+	fi
 
 	cd "${BUILDTEMP}" || error_out "Failed to move to ${BUILDTEMP}"
 
-	${SOURCE_ROOT}/exporters/strace/configure --prefix=${PREFIX} --program-prefix=proxy_exporter_ --enable-mpers=no || error_out "Failed to configure strace"
+	${SOURCE_ROOT}/exporters/strace/configure --prefix=${PREFIX} --program-prefix=proxy_exporter_ --enable-mpers=no --enable-bundled=yes --disable-gcc-Werror || error_out "Failed to configure strace"
 
 	make install -j8 || error_out "Failed to install strace"
 
